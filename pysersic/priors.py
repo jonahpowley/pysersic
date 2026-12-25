@@ -1100,18 +1100,18 @@ def estimate_sky(
     """
     if not np.ma.is_masked(image) and mask is not None:
         image = np.ma.masked_array(image, mask)
-    edge_pixels = np.concatenate(
+    # Use np.ma.concatenate on flattened slices; np.concatenate drops the mask
+    edge_pixels = np.ma.concatenate(
         (
-            image[:n_pix_sample, :],
-            image[-n_pix_sample:, :],
-            image[n_pix_sample:-n_pix_sample, :n_pix_sample],
-            image[n_pix_sample:-n_pix_sample, -n_pix_sample:],
-        ),
-        axis=None,
+            image[:n_pix_sample, :].ravel(),
+            image[-n_pix_sample:, :].ravel(),
+            image[n_pix_sample:-n_pix_sample, :n_pix_sample].ravel(),
+            image[n_pix_sample:-n_pix_sample, -n_pix_sample:].ravel(),
+        )
     )
     median_val = np.ma.median(edge_pixels)
     err_on_median = bws(edge_pixels)
-    return median_val, err_on_median, np.prod(edge_pixels.shape)
+    return median_val, err_on_median, np.ma.count(edge_pixels)
 
 
 def autoprior(
