@@ -65,6 +65,13 @@ class BaseMultiBandFitter(BaseFitter):
         else:
             self.band_names = band_names
     
+        prior = self.fitter_list[0].prior
+        self.scaled_sersic_exp = isinstance(prior, ScaledSersicExpPrior)
+        for fitter in self.fitter_list[1:]:
+            if (isinstance(fitter.prior, ScaledSersicExpPrior) != self.scaled_sersic_exp
+                    or (self.scaled_sersic_exp and fitter.prior.ordering != prior.ordering)):
+                raise ValueError("All bands must use the same scaled_sersic_exp ordering")
+
         # Make sure all priors have the same number of parameters
         self.param_names = self.fitter_list[0].prior.param_names
         for band_fitter in self.fitter_list:
@@ -120,14 +127,6 @@ class BaseMultiBandFitter(BaseFitter):
                 self.linked_params_scale[param] = params_prior_samples.std()
 
 
-        self.scaled_sersic_exp = isinstance(self.fitter_list[0].prior, ScaledSersicExpPrior)
-        if self.scaled_sersic_exp:
-            prior = self.fitter_list[0].prior
-            ordering = prior.ordering
-            if any(fitter.prior.ordering != ordering for fitter in self.fitter_list):
-                raise ValueError("All bands must use the same scaled_sersic_exp ordering")
-            ratio_params = prior.parameter_map(ordering).values()
-
         #Set defaults for all parameters that have known limits
         self.linked_params_range = {}
         for param in self.linked_params:
@@ -140,42 +139,28 @@ class BaseMultiBandFitter(BaseFitter):
             if param[:3] == 'f_1': #Slightly different condition or else would clash with 'r_eff_1'
                 self.linked_params_range[param] = [0.,1.]
 
-        if self.scaled_sersic_exp and 'u_1' in ratio_params and 'u_1' in self.linked_params:
-            self.linked_params_range['u_1'] = [0., 1.]
         self.linked_params_range.update(linked_params_range) #User-specific updates
 
         if self.scaled_sersic_exp:
             if set(self.linked_params) & set(self.const_params):
                 raise ValueError("Parameters cannot be linked and constant")
-            # An independent r_eff_1 gets the same support checks as r_eff_2
-            for param in ['r_eff_2'] + (['r_eff_1'] if 'r_eff_1' in prior.profile_params else []):
-                bounds = [get_scaled_prior_bounds(fitter.prior.dist_dict[param + fitter.prior.suffix]) for fitter in self.fitter_list]
-                lower, upper = max(float(x[0]) for x in bounds), min(float(x[1]) for x in bounds)
+            ratio_params = prior.parameter_map(prior.ordering).values()
+            for param in (prior.radius_param, 'r_eff_2', prior.shape_param, 'ellip_2'):
+                if param in self.unlinked_params:
+                    continue
+                bounds = [get_scaled_prior_bounds(f.prior.dist_dict[param + f.prior.suffix])
+                          for f in self.fitter_list]
+                # Compare decimal limits at the precision used by the priors.
+                dtype = jnp.result_type(*[value for pair in bounds for value in pair], 0.)
+                lows, highs = np.asarray(bounds, dtype=dtype).T
+                lower, upper = lows.max(), highs.min()
                 if param in self.linked_params:
-                    low, high = self.linked_params_range.setdefault(param, [lower, upper])
+                    low, high = np.asarray(linked_params_range.get(param, (lower, upper)), dtype=dtype)
                     if not np.isfinite([low, high]).all() or not lower <= low < high <= upper:
                         raise ValueError(f"Linked {param} needs a finite range inside every band's support")
-                if param in self.const_params and (float(bounds[0][0]) < lower or float(bounds[0][1]) > upper):
-                    raise ValueError(f"Constant {param} prior is incompatible with another band's support")
-            if 'u_1' in ratio_params and 'u_1' in self.linked_params:
-                low, high = self.linked_params_range['u_1']
-                if not 0 <= low < high <= 1:
-                    raise ValueError("Linked u_1 range must lie inside [0, 1]")
-
-
-            for param in (prior.shape_param, 'ellip_2'):
-                bounds = [get_scaled_prior_bounds(fitter.prior.dist_dict[param + fitter.prior.suffix]) for fitter in self.fitter_list]
-                lower, upper = max(float(x[0]) for x in bounds), min(float(x[1]) for x in bounds)
-                if param in self.linked_params:
-                    low, high = linked_params_range.get(param, [lower, upper])
-                    # Compare decimal bounds at the precision used by the prior.
-                    low, high = np.asarray([low, high], dtype=jnp.result_type(bounds[0][0], bounds[0][1], 0.))
-                    if not lower <= low < high <= upper:
-                        raise ValueError(f"Linked {param} range must lie inside every band's support")
                     self.linked_params_range[param] = [low, high]
-                if param in self.const_params and (float(bounds[0][0]) < lower or float(bounds[0][1]) > upper):
+                elif lows[0] < lower or highs[0] > upper:
                     raise ValueError(f"Constant {param} prior is incompatible with another band's support")
-
 
         #For constant parameters use the prior in the of the first band
         self.const_prior_dict = {}
