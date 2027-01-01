@@ -13,7 +13,7 @@ import numpy as np
 import pandas
 from astropy.stats import biweight_scale as bws
 from numpyro import distributions as dist
-from numpyro import infer, sample
+from numpyro import deterministic, infer, sample
 from photutils.morphology import data_properties
 
 base_sky_types = ["none", "flat", "tilted-plane"]
@@ -85,6 +85,12 @@ base_profile_params = dict(
         ],
     )
 )
+
+
+base_profile_types.append("scaled_sersic_exp")
+base_profile_params["scaled_sersic_exp"] = [
+    "xc", "yc", "flux", "f_1", "r_eff_2", "u_1", "n", "v_1", "ellip_2", "theta"
+]
 
 
 class BaseSkyPrior(eqx.Module):
@@ -584,6 +590,163 @@ class PySersicSourcePrior(BasePrior):
         return out
 
 
+def get_scaled_prior_bounds(distribution):
+    """Recover scalar physical support bounds for the scaled profile."""
+    if distribution.batch_shape or distribution.event_shape or distribution.is_discrete:
+        raise ValueError("Expected a scalar continuous prior")
+    if isinstance(distribution, dist.TransformedDistribution):
+        low, high = get_scaled_prior_bounds(distribution.base_dist)
+        for transform in distribution.transforms:
+            try:
+                sign = transform.sign
+            except NotImplementedError as error:
+                raise ValueError("Unsupported nonmonotonic transform") from error
+            if isinstance(transform, dist.transforms.SigmoidTransform):
+                first, last = jax.nn.sigmoid(low), jax.nn.sigmoid(high)
+            else:
+                first, last = transform(low), transform(high)
+            low, high = jnp.where(sign > 0, first, last), jnp.where(sign > 0, last, first)
+        return low, high
+    support = distribution.support
+    if support != dist.constraints.real and not hasattr(support, 'lower_bound') and not hasattr(support, 'upper_bound'):
+        raise ValueError("Unsupported support")
+    return getattr(support, 'lower_bound', -jnp.inf), getattr(support, 'upper_bound', jnp.inf)
+
+
+class ScaledSersicExpPrior(PySersicSourcePrior):
+    """Sample fractional Sersic radius and ellipticity within the exponential-component constraints.
+
+    For now, radii and ellipticities are intended to be fixed across bands.
+    """
+
+    r_eff_1_minimum: Optional[float] = None
+    ordering: tuple = eqx.field(static=True, default=("r_eff", "ellip"))
+
+    def __init__(self, sky_type="none", sky_guess=None, sky_guess_err=None, suffix="", r_eff_1_minimum=None,
+                 ordering=("r_eff", "ellip")):
+        if not set(ordering) <= {"r_eff", "ellip"}:
+            raise ValueError("ordering must be a subset of ('r_eff', 'ellip')")
+        # Store a canonical tuple so equal orderings compare equal
+        self.ordering = tuple(name for name in ("r_eff", "ellip") if name in ordering)
+        super().__init__("scaled_sersic_exp", sky_type, sky_guess, sky_guess_err, suffix)
+        self.r_eff_1_minimum = None
+        if r_eff_1_minimum is not None:
+            if "r_eff" not in self.ordering:
+                raise ValueError("r_eff_1_minimum requires the radius ordering")
+            if not np.isfinite(r_eff_1_minimum) or r_eff_1_minimum <= 0:
+                raise ValueError('r_eff_1_minimum must be finite and positive')
+            self.r_eff_1_minimum = float(r_eff_1_minimum)
+
+    def with_r_eff_1_minimum(self, floor):
+        """Return a prior with a new pixel floor for the Sersic radius; None restores the r_eff_2-prior floor."""
+        if floor is not None:
+            if "r_eff" not in self.ordering:
+                raise ValueError("r_eff_1_minimum requires the radius ordering")
+            if not np.isfinite(floor) or floor <= 0:
+                raise ValueError('r_eff_1_minimum must be finite and positive')
+            r_eff_2_prior = self.dist_dict.get('r_eff_2' + self.suffix)
+            if r_eff_2_prior is not None and floor > float(get_scaled_prior_bounds(r_eff_2_prior)[0]):
+                raise ValueError('r_eff_1_minimum cannot exceed the r_eff_2 prior lower support')
+        floor = None if floor is None else float(floor)
+        return eqx.tree_at(lambda prior: prior.r_eff_1_minimum, self, floor, is_leaf=lambda value: value is None)
+
+    @property
+    def radius_param(self):
+        """Return the sampled Sersic radius parameter: u_1 when ordered, else r_eff_1."""
+        return "u_1" if "r_eff" in self.ordering else "r_eff_1"
+
+    @property
+    def shape_param(self):
+        """Return the sampled Sersic ellipticity parameter: v_1 when ordered, else ellip_1."""
+        return "v_1" if "ellip" in self.ordering else "ellip_1"
+
+    @property
+    def profile_params(self):
+        """Return the free parameter names (without suffix) implied by the ordering."""
+        swap = {"u_1": self.radius_param, "v_1": self.shape_param}
+        return [swap.get(name, name) for name in base_profile_params[self.profile_type]]
+
+    @property
+    def r_eff_1_floor(self):
+        """Return the effective Sersic floor in pixels."""
+        if self.r_eff_1_minimum is not None:
+            return self.r_eff_1_minimum
+        return get_scaled_prior_bounds(self.dist_dict['r_eff_2' + self.suffix])[0]
+
+    @property
+    def ellip_1_minimum(self):
+        """Return the lower physical support of the ellip_2 prior."""
+        return get_scaled_prior_bounds(self.dist_dict['ellip_2' + self.suffix])[0]
+
+    def _set_dist(self, name, prior):
+        # Reject the inactive parameter of each (ratio, physical) pair
+        inactive = {'u_1', 'r_eff_1', 'v_1', 'ellip_1'} - {self.radius_param, self.shape_param}
+        if name in {param + self.suffix for param in inactive}:
+            param = name.removesuffix(self.suffix)
+            hint = {'r_eff_1': 'u_1', 'ellip_1': 'v_1', 'u_1': 'r_eff_1', 'v_1': 'ellip_1'}[param]
+            raise ValueError(f"{param} is not independent for ordering {self.ordering}; configure {hint} instead of {param}")
+        if name in ('v_1' + self.suffix, 'ellip_1' + self.suffix, 'ellip_2' + self.suffix):
+            low, high = get_scaled_prior_bounds(prior)
+            valid = 0 <= low < high <= 1 if name.startswith('v_1') else 0 <= low < high < 1
+            if not valid:
+                raise ValueError("v_1 support must lie inside [0, 1]; ellip_1 and ellip_2 need support inside [0, 1)")
+        if name == 's_1' + self.suffix:
+            raise ValueError("Only r_eff_2 and u_1 or r_eff_1 have independent radius priors")
+        if name in ('r_eff_2' + self.suffix, 'u_1' + self.suffix, 'r_eff_1' + self.suffix):
+            low, high = get_scaled_prior_bounds(prior)
+            if name.startswith('r_eff') and (not np.isfinite(low) or low <= 0 or not high > low):
+                raise ValueError(f"{name.removesuffix(self.suffix)} needs a finite positive lower support and nonzero width")
+            if name.startswith('r_eff_2') and self.r_eff_1_minimum is not None and low < self.r_eff_1_minimum:
+                raise ValueError('r_eff_2 prior lower support cannot be below r_eff_1_minimum')
+            if name.startswith('u_1') and not 0 <= low < high <= 1:
+                raise ValueError("u_1 support must lie inside [0, 1]")
+        super()._set_dist(name, prior)
+
+    def check_vars(self, verbose=False):
+        expected = {name + self.suffix for name in self.profile_params}
+        return set(self.dist_dict) == expected
+
+    def derive_r_eff_1(self, params, param_suffix=None):
+        """Add the physical Sersic radius above the effective Sersic floor; unchanged without the radius ordering."""
+        if "r_eff" not in self.ordering:
+            return params
+        param_suffix = self.suffix if param_suffix is None else param_suffix
+        r_min = self.r_eff_1_floor
+        r_eff_2 = params['r_eff_2' + param_suffix]
+        fraction = params['u_1' + param_suffix]
+        params['r_eff_1' + param_suffix] = deterministic('r_eff_1' + self.suffix, r_min + fraction * (r_eff_2 - r_min))
+        return params
+
+    def get_ellip_1(self, params, param_suffix=None):
+        """Derive the physical Sersic ellipticity from its fractional parameter.
+
+        Parameters
+        ----------
+        params : dict
+            Sampled independent parameters.
+        param_suffix : str or None
+            Suffix used in parameter keys; defaults to the prior suffix.
+
+        Returns
+        -------
+        dict
+            Parameters including deterministic ellip_1; unchanged without the ellipticity ordering.
+        """
+        if "ellip" not in self.ordering:
+            return params
+        param_suffix = self.suffix if param_suffix is None else param_suffix
+        floor = self.ellip_1_minimum
+        ellip_2 = params['ellip_2' + param_suffix]
+        fraction = params['v_1' + param_suffix]
+        params['ellip_1' + param_suffix] = deterministic('ellip_1' + self.suffix, floor + fraction * (ellip_2 - floor))
+        return params
+
+    def __call__(self):
+        if not self.check_vars():
+            raise ValueError("Incomplete scaled_sersic_exp prior")
+        return self.get_ellip_1(self.derive_r_eff_1(super().__call__()))
+
+
 class PySersicMultiPrior(BasePrior):
     """
     Class used for priors for multi source fitting in PySersic
@@ -620,6 +783,8 @@ class PySersicMultiPrior(BasePrior):
         suffix : Optional[str], optional
             Additional suffix to add to each variable name, by default ""
         """
+        if any(profile == 'scaled_sersic_exp' for profile in catalog['type']):
+            raise ValueError("scaled_sersic_exp multisource is not supported")
         properties = SourceProperties(-99)
 
         if sky_type != "none":
@@ -698,19 +863,14 @@ def update_prior_suffix(prior: BasePrior, new_suffix: str) -> BasePrior:
     old_suffix = copy(prior.suffix)
 
     def name_change(s: str) -> str:
-        new_s = copy(s)
-        if len(old_suffix) == 0:
-            new_s += new_suffix
-        else:
-            new_s = new_s.replace(old_suffix, new_suffix)
-        return new_s
+        return s.removesuffix(old_suffix) + new_suffix
 
     new_dist_dict = {}
     for k, v in prior.dist_dict.items():
         new_dist_dict[name_change(k)] = prior.dist_dict[k]
 
     new_reparam_dict = {}
-    for k, v in prior.dist_dict.items():
+    for k, v in prior.reparam_dict.items():
         new_reparam_dict[name_change(k)] = prior.reparam_dict[k]
 
     new_prior = eqx.tree_at(lambda t: t.reparam_dict, prior, new_reparam_dict)
@@ -722,7 +882,7 @@ def update_prior_suffix(prior: BasePrior, new_suffix: str) -> BasePrior:
         new_dist_dict[name_change(k)] = prior.sky_prior.dist_dict[k]
 
     new_reparam_dict = {}
-    for k, v in prior.sky_prior.dist_dict.items():
+    for k, v in prior.sky_prior.reparam_dict.items():
         new_reparam_dict[name_change(k)] = prior.sky_prior.reparam_dict[k]
 
     new_prior = eqx.tree_at(
@@ -954,6 +1114,7 @@ class SourceProperties:
         profile_type: str,
         sky_type: Optional[str] = "none",
         suffix: Optional[str] = "",
+        ordering: Optional[tuple] = None,
     ) -> PySersicSourcePrior:
         """Function to generate default priors based on a given image and profile type
 
@@ -965,14 +1126,22 @@ class SourceProperties:
             Type of sky model to use, must be one of: 'none', 'flat', 'tilted-plane'
         suffix : str, default ''
             Add suffix onto all source related variables, generally only used to number sources in MultiPrior
+        ordering : tuple, optional
+            Component ordering for scaled_sersic_exp, subset of ('r_eff', 'ellip'); None uses both
         Returns
         -------
         PySersicSourcePrior
             Pysersic prior object to be used to initialize FitSingle
         """
 
-        prior = PySersicSourcePrior(
-            profile_type=profile_type,
+        prior_class = ScaledSersicExpPrior if profile_type == 'scaled_sersic_exp' else PySersicSourcePrior
+        profile_kwargs = {} if profile_type == 'scaled_sersic_exp' else {'profile_type': profile_type}
+        if ordering is not None:
+            if profile_type != 'scaled_sersic_exp':
+                raise ValueError("ordering is only supported for scaled_sersic_exp")
+            profile_kwargs['ordering'] = ordering
+        prior = prior_class(
+            **profile_kwargs,
             sky_type=sky_type,
             suffix=suffix,
             sky_guess=self.sky_guess,
@@ -1001,7 +1170,7 @@ class SourceProperties:
             if profile_type == "spergel":
                 prior.set_uniform_prior('nu_star',0.2,10.)
 
-        elif profile_type in ["doublesersic", "sersic_exp"]:
+        elif profile_type in ["doublesersic", "sersic_exp", "scaled_sersic_exp"]:
             prior.set_uniform_prior("f_1", 0.0, 1.0)
 
             # prior.set_custom_prior('theta',
@@ -1011,9 +1180,12 @@ class SourceProperties:
 
             r_loc1 = self.r_eff_guess / 1.5
             r_eff_guess_err1 = jnp.sqrt(self.r_eff_guess / 1.5)
-            prior.set_truncated_gaussian_prior(
-                "r_eff_1", r_loc1, r_eff_guess_err1, low=0.5
-            )
+            if profile_type == 'scaled_sersic_exp' and 'r_eff' in prior.ordering:
+                prior.set_uniform_prior('u_1', 0., 1.)
+            else:
+                prior.set_truncated_gaussian_prior(
+                    "r_eff_1", r_loc1, r_eff_guess_err1, low=0.5
+                )
 
             r_loc2 = self.r_eff_guess * 1.5
             r_eff_guess_err2 = jnp.sqrt(self.r_eff_guess * 1.5)
@@ -1021,7 +1193,10 @@ class SourceProperties:
                 "r_eff_2", r_loc2, r_eff_guess_err2, low=0.5
             )
 
-            prior.set_uniform_prior("ellip_1", 0, 0.9)
+            if profile_type == 'scaled_sersic_exp' and 'ellip' in prior.ordering:
+                prior.set_uniform_prior("v_1", 0, 1)
+            else:
+                prior.set_uniform_prior("ellip_1", 0, 0.9)
             prior.set_uniform_prior("ellip_2", 0, 0.9)
             if profile_type == "doublesersic":
                 prior.set_truncated_gaussian_prior("n_1", 4, 1, low=0.65, high=6)
@@ -1115,7 +1290,7 @@ def estimate_sky(
 
 
 def autoprior(
-    image: np.array, profile_type: "str", mask: np.array = None, sky_type: str = "none"
+    image: np.array, profile_type: "str", mask: np.array = None, sky_type: str = "none", ordering: tuple = None
 ) -> PySersicSourcePrior:
     """Simple wrapper function to generate a prior using the built-in defaults. This can be used as a starting place but may not work for all sources
 
@@ -1129,6 +1304,8 @@ def autoprior(
         pixel by pixel mask, by default None
     sky_type : str
         Type of sky to fit, default 'none'
+    ordering : tuple, optional
+        Component ordering for scaled_sersic_exp, subset of ('r_eff', 'ellip'); None uses both
 
     Returns
     -------
@@ -1138,5 +1315,5 @@ def autoprior(
 
     props = SourceProperties(image=image, mask=mask)
 
-    prior = props.generate_prior(profile_type=profile_type, sky_type=sky_type)
+    prior = props.generate_prior(profile_type=profile_type, sky_type=sky_type, ordering=ordering)
     return prior
