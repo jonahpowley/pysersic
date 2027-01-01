@@ -122,12 +122,11 @@ class BaseMultiBandFitter(BaseFitter):
 
         self.scaled_sersic_exp = isinstance(self.fitter_list[0].prior, ScaledSersicExpPrior)
         if self.scaled_sersic_exp:
-            ordering = self.fitter_list[0].prior.ordering
+            prior = self.fitter_list[0].prior
+            ordering = prior.ordering
             if any(fitter.prior.ordering != ordering for fitter in self.fitter_list):
                 raise ValueError("All bands must use the same scaled_sersic_exp ordering")
-            # Sampled Sersic radius/ellipticity parameters and the ratio parameters among them
-            radius_param, shape_param = self.fitter_list[0].prior.radius_param, self.fitter_list[0].prior.shape_param
-            ratio_params = [param for param in (radius_param, shape_param) if param in ('u_1', 'v_1')]
+            ratio_params = prior.parameter_map(ordering).values()
 
         #Set defaults for all parameters that have known limits
         self.linked_params_range = {}
@@ -149,7 +148,7 @@ class BaseMultiBandFitter(BaseFitter):
             if set(self.linked_params) & set(self.const_params):
                 raise ValueError("Parameters cannot be linked and constant")
             # An independent r_eff_1 gets the same support checks as r_eff_2
-            for param in ['r_eff_2'] + (['r_eff_1'] if radius_param == 'r_eff_1' else []):
+            for param in ['r_eff_2'] + (['r_eff_1'] if 'r_eff_1' in prior.profile_params else []):
                 bounds = [get_scaled_prior_bounds(fitter.prior.dist_dict[param + fitter.prior.suffix]) for fitter in self.fitter_list]
                 lower, upper = max(float(x[0]) for x in bounds), min(float(x[1]) for x in bounds)
                 if param in self.linked_params:
@@ -164,7 +163,7 @@ class BaseMultiBandFitter(BaseFitter):
                     raise ValueError("Linked u_1 range must lie inside [0, 1]")
 
 
-            for param in (shape_param, 'ellip_2'):
+            for param in (prior.shape_param, 'ellip_2'):
                 bounds = [get_scaled_prior_bounds(fitter.prior.dist_dict[param + fitter.prior.suffix]) for fitter in self.fitter_list]
                 lower, upper = max(float(x[0]) for x in bounds), min(float(x[1]) for x in bounds)
                 if param in self.linked_params:
@@ -312,9 +311,9 @@ class BaseMultiBandFitter(BaseFitter):
                     params_dict[band_name][param_name] = sample(f'{param_name}_{band_name}', band_fitter.prior.dist_dict[f'{param_name}_{band_name}'])
                 
                 if self.scaled_sersic_exp:
-                    params_dict[band_name] = band_fitter.prior.derive_r_eff_1(params_dict[band_name], param_suffix="")
-                    params_dict[band_name] = band_fitter.prior.get_ellip_1(params_dict[band_name], param_suffix="")
-                    for param in (band_fitter.prior.radius_param, 'r_eff_2', band_fitter.prior.shape_param, 'ellip_2'):
+                    prior = band_fitter.prior
+                    params_dict[band_name] = prior.derive_params(params_dict[band_name], param_suffix="")
+                    for param in (prior.radius_param, 'r_eff_2', prior.shape_param, 'ellip_2'):
                         if param in self.const_params:
                             deterministic(f'{param}_{band_name}', params_dict[band_name][param])
 
