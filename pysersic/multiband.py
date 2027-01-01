@@ -98,6 +98,7 @@ class BaseMultiBandFitter(BaseFitter):
         #Update reparam dict, linked parameters are handled in each subclass
         self.reparam_dict = {}
         for band_name, band_fitter in zip(self.band_names, self.fitter_list):
+            self.reparam_dict.update(band_fitter.prior.sky_prior.reparam_dict)
             for param_name in self.unlinked_params:
                 name = f'{param_name}_{band_name}'
                 if name in band_fitter.prior.reparam_dict:
