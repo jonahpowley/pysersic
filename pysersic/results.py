@@ -168,7 +168,7 @@ class PySersicResults():
                     to_drop.append(var)
                     if save_model:
                         self.models = data['posterior'][var]
-            data.posterior.ds = data.posterior.ds.drop_vars(to_drop).drop_dims(['model_dim_0','model_dim_1'], errors = 'ignore')
+            data.posterior.ds = data.posterior.ds.drop_vars(to_drop).drop_dims(['model_dim_0', 'model_dim_1', 'model_dim_2'], errors='ignore')
         return data
 
 
@@ -298,7 +298,7 @@ class PySersicResults():
             chain object
         """
 
-        return az.extract(self.idata)
+        return az.extract(self.idata, keep_dataset=True)
 
     
     def compute_statistic(self,parameter:str,func:Callable,)->ArrayLike:
@@ -374,7 +374,7 @@ class PySersicResults():
         post_dict = {}
         for key in post_raw:
             post_dict[key] = post_raw[key][jnp.newaxis,]
-        idata = az.from_dict(post_dict)
+        idata = az.from_dict({'posterior': post_dict})
         idata = self._parse_injested_data(idata,purge_extra=purge_extra, save_model= False)
         return idata
 
@@ -433,7 +433,7 @@ def parse_multi_results(results: PySersicResults, source_num: int) -> PySersicRe
         name_map = dict(zip(source_names, param_names))
         ds_renamed = ds.rename_vars(name_map)
 
-        idata_source = az.from_dict({'posterior':ds_renamed})
+        idata_source = xarray.DataTree.from_dict({'posterior': ds_renamed})
 
         new_res.__delattr__('idata')
         new_res.__setattr__('idata', idata_source)
@@ -537,4 +537,4 @@ def plot_residual(image: np.array,model: np.array,mask: np.array = None,scale:fl
     ax1_divider = make_axes_locatable(ax[2])
     cax1 = ax1_divider.append_axes("right", size="7%", pad="2%")
     cb1 = fig.colorbar(ri, cax=cax1)
-    return fig, ax 
+    return fig, ax
