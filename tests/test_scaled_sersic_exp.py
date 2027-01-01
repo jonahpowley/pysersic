@@ -358,6 +358,7 @@ def test_beta_fraction_linked_range(make_fitter, cls):
 def test_component_ordering(make_fitter, ordering, radius, shape):
     image = make_fitter().data
     prior = priors.SourceProperties(image).generate_prior('scaled_sersic_exp', suffix='_a', ordering=ordering)
+    assert prior.profile_params == ["xc", "yc", "flux", "f_1", "r_eff_2", radius, "n", shape, "ellip_2", "theta"]
     assert prior.check_vars() and radius + '_a' in prior.dist_dict and shape + '_a' in prior.dist_dict
     sites = handlers.trace(handlers.seed(prior, 0)).get_trace()
     for ratio, physical in (('u_1', 'r_eff_1'), ('v_1', 'ellip_1')):

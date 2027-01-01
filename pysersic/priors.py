@@ -614,10 +614,7 @@ def get_scaled_prior_bounds(distribution):
 
 
 class ScaledSersicExpPrior(PySersicSourcePrior):
-    """Sample fractional Sersic radius and ellipticity within the exponential-component constraints.
-
-    For now, radii and ellipticities are intended to be fixed across bands.
-    """
+    """Order the Sersic radius, ellipticity, both (default), or neither relative to the exponential."""
 
     r_eff_1_minimum: Optional[float] = None
     ordering: tuple = eqx.field(static=True, default=("r_eff", "ellip"))
@@ -629,36 +626,41 @@ class ScaledSersicExpPrior(PySersicSourcePrior):
         # Store a canonical tuple so equal orderings compare equal
         self.ordering = tuple(name for name in ("r_eff", "ellip") if name in ordering)
         super().__init__("scaled_sersic_exp", sky_type, sky_guess, sky_guess_err, suffix)
-        self.r_eff_1_minimum = None
-        if r_eff_1_minimum is not None:
-            if "r_eff" not in self.ordering:
-                raise ValueError("r_eff_1_minimum requires the radius ordering")
-            if not np.isfinite(r_eff_1_minimum) or r_eff_1_minimum <= 0:
-                raise ValueError('r_eff_1_minimum must be finite and positive')
-            self.r_eff_1_minimum = float(r_eff_1_minimum)
+        self.r_eff_1_minimum = self._validate_floor(r_eff_1_minimum)
+
+    def _validate_floor(self, floor):
+        """Check the pixel floor against the active ordering and any existing radius prior."""
+        if floor is None:
+            return None
+        if "r_eff" not in self.ordering:
+            raise ValueError("r_eff_1_minimum requires the radius ordering")
+        if not np.isfinite(floor) or floor <= 0:
+            raise ValueError('r_eff_1_minimum must be finite and positive')
+        r_eff_2_prior = self.dist_dict.get('r_eff_2' + self.suffix)
+        if r_eff_2_prior is not None and floor > float(get_scaled_prior_bounds(r_eff_2_prior)[0]):
+            raise ValueError('r_eff_1_minimum cannot exceed the r_eff_2 prior lower support')
+        return float(floor)
 
     def with_r_eff_1_minimum(self, floor):
-        """Return a prior with a new pixel floor for the Sersic radius; None restores the r_eff_2-prior floor."""
-        if floor is not None:
-            if "r_eff" not in self.ordering:
-                raise ValueError("r_eff_1_minimum requires the radius ordering")
-            if not np.isfinite(floor) or floor <= 0:
-                raise ValueError('r_eff_1_minimum must be finite and positive')
-            r_eff_2_prior = self.dist_dict.get('r_eff_2' + self.suffix)
-            if r_eff_2_prior is not None and floor > float(get_scaled_prior_bounds(r_eff_2_prior)[0]):
-                raise ValueError('r_eff_1_minimum cannot exceed the r_eff_2 prior lower support')
-        floor = None if floor is None else float(floor)
+        """Set the pixel floor on a copy, or use the r_eff_2 lower bound if None."""
+        floor = self._validate_floor(floor)
         return eqx.tree_at(lambda prior: prior.r_eff_1_minimum, self, floor, is_leaf=lambda value: value is None)
+
+    @staticmethod
+    def parameter_map(ordering=("r_eff", "ellip")):
+        """Map derived physical parameters to their sampled fractions."""
+        return {name + "_1": ratio for name, ratio in (("r_eff", "u_1"), ("ellip", "v_1"))
+                if name in ordering}
 
     @property
     def radius_param(self):
-        """Return the sampled Sersic radius parameter: u_1 when ordered, else r_eff_1."""
-        return "u_1" if "r_eff" in self.ordering else "r_eff_1"
+        """Return the sampled Sersic radius parameter."""
+        return self.parameter_map(self.ordering).get("r_eff_1", "r_eff_1")
 
     @property
     def shape_param(self):
-        """Return the sampled Sersic ellipticity parameter: v_1 when ordered, else ellip_1."""
-        return "v_1" if "ellip" in self.ordering else "ellip_1"
+        """Return the sampled Sersic ellipticity parameter."""
+        return self.parameter_map(self.ordering).get("ellip_1", "ellip_1")
 
     @property
     def profile_params(self):
@@ -679,27 +681,27 @@ class ScaledSersicExpPrior(PySersicSourcePrior):
         return get_scaled_prior_bounds(self.dist_dict['ellip_2' + self.suffix])[0]
 
     def _set_dist(self, name, prior):
-        # Reject the inactive parameter of each (ratio, physical) pair
-        inactive = {'u_1', 'r_eff_1', 'v_1', 'ellip_1'} - {self.radius_param, self.shape_param}
-        if name in {param + self.suffix for param in inactive}:
-            param = name.removesuffix(self.suffix)
-            hint = {'r_eff_1': 'u_1', 'ellip_1': 'v_1', 'u_1': 'r_eff_1', 'v_1': 'ellip_1'}[param]
-            raise ValueError(f"{param} is not independent for ordering {self.ordering}; configure {hint} instead of {param}")
-        if name in ('v_1' + self.suffix, 'ellip_1' + self.suffix, 'ellip_2' + self.suffix):
+        param = name.removesuffix(self.suffix)
+        for physical, ratio in self.parameter_map().items():
+            if param in (physical, ratio) and param not in self.profile_params:
+                active = ratio if param == physical else physical
+                raise ValueError(f"{param} is not independent for ordering {self.ordering}; configure {active} instead of {param}")
+        if param in ("u_1", "v_1"):
             low, high = get_scaled_prior_bounds(prior)
-            valid = 0 <= low < high <= 1 if name.startswith('v_1') else 0 <= low < high < 1
-            if not valid:
-                raise ValueError("v_1 support must lie inside [0, 1]; ellip_1 and ellip_2 need support inside [0, 1)")
-        if name == 's_1' + self.suffix:
+            if not 0 <= low < high <= 1:
+                raise ValueError(f"{param} support must lie inside [0, 1]")
+        elif param in ("ellip_1", "ellip_2"):
+            low, high = get_scaled_prior_bounds(prior)
+            if not 0 <= low < high < 1:
+                raise ValueError(f"{param} support must lie inside [0, 1)")
+        elif param in ("r_eff_1", "r_eff_2"):
+            low, high = get_scaled_prior_bounds(prior)
+            if not np.isfinite(low) or not 0 < low < high:
+                raise ValueError(f"{param} needs a finite positive lower support and nonzero width")
+            if param == "r_eff_2" and self.r_eff_1_minimum is not None and low < self.r_eff_1_minimum:
+                raise ValueError("r_eff_2 prior lower support cannot be below r_eff_1_minimum")
+        elif param == "s_1":
             raise ValueError("Only r_eff_2 and u_1 or r_eff_1 have independent radius priors")
-        if name in ('r_eff_2' + self.suffix, 'u_1' + self.suffix, 'r_eff_1' + self.suffix):
-            low, high = get_scaled_prior_bounds(prior)
-            if name.startswith('r_eff') and (not np.isfinite(low) or low <= 0 or not high > low):
-                raise ValueError(f"{name.removesuffix(self.suffix)} needs a finite positive lower support and nonzero width")
-            if name.startswith('r_eff_2') and self.r_eff_1_minimum is not None and low < self.r_eff_1_minimum:
-                raise ValueError('r_eff_2 prior lower support cannot be below r_eff_1_minimum')
-            if name.startswith('u_1') and not 0 <= low < high <= 1:
-                raise ValueError("u_1 support must lie inside [0, 1]")
         super()._set_dist(name, prior)
 
     def check_vars(self, verbose=False):
@@ -707,44 +709,32 @@ class ScaledSersicExpPrior(PySersicSourcePrior):
         return set(self.dist_dict) == expected
 
     def derive_r_eff_1(self, params, param_suffix=None):
-        """Add the physical Sersic radius above the effective Sersic floor; unchanged without the radius ordering."""
-        if "r_eff" not in self.ordering:
-            return params
-        param_suffix = self.suffix if param_suffix is None else param_suffix
-        r_min = self.r_eff_1_floor
-        r_eff_2 = params['r_eff_2' + param_suffix]
-        fraction = params['u_1' + param_suffix]
-        params['r_eff_1' + param_suffix] = deterministic('r_eff_1' + self.suffix, r_min + fraction * (r_eff_2 - r_min))
+        """Derive the ordered Sersic radius in pixels."""
+        if "r_eff" in self.ordering:
+            suffix = self.suffix if param_suffix is None else param_suffix
+            floor = self.r_eff_1_floor
+            radius = floor + params["u_1" + suffix] * (params["r_eff_2" + suffix] - floor)
+            params["r_eff_1" + suffix] = deterministic("r_eff_1" + self.suffix, radius)
         return params
 
     def get_ellip_1(self, params, param_suffix=None):
-        """Derive the physical Sersic ellipticity from its fractional parameter.
-
-        Parameters
-        ----------
-        params : dict
-            Sampled independent parameters.
-        param_suffix : str or None
-            Suffix used in parameter keys; defaults to the prior suffix.
-
-        Returns
-        -------
-        dict
-            Parameters including deterministic ellip_1; unchanged without the ellipticity ordering.
-        """
-        if "ellip" not in self.ordering:
-            return params
-        param_suffix = self.suffix if param_suffix is None else param_suffix
-        floor = self.ellip_1_minimum
-        ellip_2 = params['ellip_2' + param_suffix]
-        fraction = params['v_1' + param_suffix]
-        params['ellip_1' + param_suffix] = deterministic('ellip_1' + self.suffix, floor + fraction * (ellip_2 - floor))
+        """Derive the ordered Sersic ellipticity."""
+        if "ellip" in self.ordering:
+            suffix = self.suffix if param_suffix is None else param_suffix
+            floor = self.ellip_1_minimum
+            ellip = floor + params["v_1" + suffix] * (params["ellip_2" + suffix] - floor)
+            params["ellip_1" + suffix] = deterministic("ellip_1" + self.suffix, ellip)
         return params
+
+    def derive_params(self, params, param_suffix=None):
+        """Use unsuffixed multiband inputs when requested, retaining band-specific site names."""
+        params = self.derive_r_eff_1(params, param_suffix)
+        return self.get_ellip_1(params, param_suffix)
 
     def __call__(self):
         if not self.check_vars():
             raise ValueError("Incomplete scaled_sersic_exp prior")
-        return self.get_ellip_1(self.derive_r_eff_1(super().__call__()))
+        return self.derive_params(super().__call__())
 
 
 class PySersicMultiPrior(BasePrior):
@@ -1180,7 +1170,7 @@ class SourceProperties:
 
             r_loc1 = self.r_eff_guess / 1.5
             r_eff_guess_err1 = jnp.sqrt(self.r_eff_guess / 1.5)
-            if profile_type == 'scaled_sersic_exp' and 'r_eff' in prior.ordering:
+            if profile_type == "scaled_sersic_exp" and prior.radius_param == "u_1":
                 prior.set_uniform_prior('u_1', 0., 1.)
             else:
                 prior.set_truncated_gaussian_prior(
@@ -1193,7 +1183,7 @@ class SourceProperties:
                 "r_eff_2", r_loc2, r_eff_guess_err2, low=0.5
             )
 
-            if profile_type == 'scaled_sersic_exp' and 'ellip' in prior.ordering:
+            if profile_type == "scaled_sersic_exp" and prior.shape_param == "v_1":
                 prior.set_uniform_prior("v_1", 0, 1)
             else:
                 prior.set_uniform_prior("ellip_1", 0, 0.9)
