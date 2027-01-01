@@ -228,7 +228,7 @@ def test_single_inference(make_fitter, method):
         draws = fitter.find_MAP(jax.random.PRNGKey(9))
         assert np.sqrt(np.mean(((draws['model'] - fitter.data) / fitter.rms)**2)) < 2.
     elif method == 'nuts':
-        mcmc = infer.MCMC(infer.NUTS(model, max_tree_depth=6), num_warmup=100, num_samples=64, num_chains=1, progress_bar=False)
+        mcmc = infer.MCMC(infer.NUTS(model, max_tree_depth=6), num_warmup=300, num_samples=64, num_chains=1, progress_bar=False)
         mcmc.run(jax.random.PRNGKey(10))
         draws = mcmc.get_samples()
         assert not np.any(mcmc.get_extra_fields()['diverging'])
@@ -328,20 +328,45 @@ def test_multiband_ellipticity_supports(make_fitter):
 
 
 @pytest.mark.parametrize('cls', [FitMultiBandPoly, FitMultiBandBSpline])
-def test_matching_decimal_ellipticity_ranges(make_fitter, cls):
-    fitters = [make_fitter(), make_fitter()]
+def test_matching_decimal_ranges(make_fitter, cls):
+    fitters = [make_fitter(low=.3), make_fitter(low=.3)]
+    ranges = {'u_1': [.2, .8], 'v_1': [.2, .8], 'ellip_2': [.2, .8], 'r_eff_2': [.3, 6.]}
     for fitter in fitters:
-        for param in ('v_1', 'ellip_2'):
-            fitter.prior.set_uniform_prior(param, .2, .8)
-    ranges = {'v_1': [.2, .8], 'ellip_2': [.2, .8]}
-    multiband = cls(fitters, [1., 2.], ['v_1', 'ellip_2'], linked_params_range=ranges)
-    low, high = priors.get_scaled_prior_bounds(multiband.fitter_list[0].prior.dist_dict['v_1' + multiband.fitter_list[0].prior.suffix])
-    np.testing.assert_array_equal(multiband.linked_params_range['v_1'], [low, high])
-    for param in ('v_1', 'ellip_2'):
-        for bounds in ([.199, .8], [.2, .801]):
+        for param, bounds in ranges.items():
+            fitter.prior.set_uniform_prior(param, *bounds)
+    multiband = cls(fitters, [1., 2.], list(ranges), linked_params_range=ranges)
+    for param, (low, high) in ranges.items():
+        dist = fitters[0].prior.dist_dict[param]
+        np.testing.assert_array_equal(multiband.linked_params_range[param], priors.get_scaled_prior_bounds(dist))
+        for bounds in ([low - .001, high], [low, high + .001]):
             with pytest.raises(ValueError, match=f'Linked {param}'):
-                cls(fitters, [1., 2.], [param],
-                    linked_params_range={param: bounds})
+                cls(fitters, [1., 2.], [param], linked_params_range={param: bounds})
+
+
+@pytest.mark.parametrize('cls', [FitMultiBandPoly, FitMultiBandBSpline])
+def test_radius_fraction_support(make_fitter, cls):
+    first, second = make_fitter(), make_fitter()
+    first.prior.set_uniform_prior('u_1', .2, .6)
+    second.prior.set_uniform_prior('u_1', .4, .5)
+    fitter = cls([first, second], [1., 2.], ['u_1'], band_names=['a', 'b'])
+    assert fitter.linked_params_range['u_1'] == pytest.approx([.4, .5])
+    draws = infer.Predictive(fitter.build_model(), num_samples=64)(jax.random.PRNGKey(4))
+    for band in ('a', 'b'):
+        values = draws['u_1_' + band]
+        assert np.all((.4 <= values) & (values <= .5))
+    with pytest.raises(ValueError, match='Constant u_1'):
+        cls([first, second], [1., 2.], [], const_params=['u_1'])
+    cls([second, first], [1., 2.], [], const_params=['u_1'])
+    second.prior.set_uniform_prior('u_1', .7, .9)
+    with pytest.raises(ValueError, match='Linked u_1'):
+        cls([first, second], [1., 2.], ['u_1'])
+
+
+def test_mixed_orderings(make_fitter):
+    first, second = make_fitter(), make_fitter()
+    second.prior = priors.autoprior(second.data, 'scaled_sersic_exp', ordering=('ellip',))
+    with pytest.raises(ValueError, match='same scaled_sersic_exp ordering'):
+        FitMultiBandPoly([first, second], [1., 2.], ['u_1'])
 
 
 @pytest.mark.parametrize('cls', [FitMultiBandPoly, FitMultiBandBSpline])
